@@ -71,6 +71,20 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Add luci-app-airoha-npu (oxygen branch)
+        run: |
+          git clone --depth 1 -b oxygen \
+            https://github.com/oxygeny/luci-app-airoha-npu.git /tmp/luci-app-airoha-npu
+          # Only copy the standard package layout; the nested legacy Makefile
+          # (include ../../luci.mk) would break the package scan.
+          mkdir -p package/luci-app-airoha-npu
+          cp -R /tmp/luci-app-airoha-npu/Makefile \
+                /tmp/luci-app-airoha-npu/LICENSE \
+                /tmp/luci-app-airoha-npu/htdocs \
+                /tmp/luci-app-airoha-npu/po \
+                /tmp/luci-app-airoha-npu/root \
+                package/luci-app-airoha-npu/
+
       - name: Load repository signing key
         env:
           PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
@@ -94,17 +108,17 @@ jobs:
       - name: Build ${{ matrix.target }}
         run: make -j"$(nproc)"
 
-      - name: Pack ${{ matrix.target }}
+      - name: Collect ${{ matrix.target }} files
         run: |
-          mkdir release
-          tar --zstd -cf "release/ponwrt-${{ matrix.target }}.tar.zst" \
-            -C bin/targets/airoha "${{ matrix.target }}"
+          mkdir -p release
+          cp -a "bin/targets/airoha/${{ matrix.target }}" "release/${{ matrix.target }}"
+          rm -f "release/${{ matrix.target }}/sha256sums"
 
       - name: Upload ${{ matrix.target }}
         uses: actions/upload-artifact@v4
         with:
           name: ponwrt-${{ matrix.target }}
-          path: release/*.tar.zst
+          path: release
           if-no-files-found: error
           retention-days: 7
 
@@ -116,16 +130,56 @@ jobs:
       contents: write
 
     steps:
-      - name: Download firmware archives
+      - name: Download firmware files
         uses: actions/download-artifact@v4
         with:
           pattern: ponwrt-*
           path: release
-          merge-multiple: true
 
-      - name: Create checksums
+      - name: Organize files and create checksums
         working-directory: release
-        run: sha256sum *.tar.zst > sha256sums
+        run: |
+          # Flatten each artifact directory: the artifact may or may not
+          # preserve the per-target subdirectory inside it
+          for dir in ponwrt-*/; do
+            target="${dir#ponwrt-}"
+            target="${target%/}"
+            mkdir -p "flat-$target"
+            find "$dir" -type f -exec mv -t "flat-$target" {} +
+            rm -rf "$dir"
+            mv "flat-$target" "ponwrt-$target"
+          done
+          # Bundle each target's package repository (*.apk + packages.adb)
+          # into a single archive so the release isn't flooded with apk assets.
+          # Firmware images stay as individual downloadable assets.
+          for dir in ponwrt-*/; do
+            target="${dir#ponwrt-}"
+            target="${target%/}"
+            mkdir -p "$dir/packages"
+            find "$dir" -maxdepth 1 -type f \( -name '*.apk' -o -name '*.adb' \) \
+              -exec mv -t "$dir/packages" {} +
+            if [ -n "$(ls -A "$dir/packages" 2>/dev/null)" ]; then
+              tar -czf "$dir/ponwrt-$target-packages.tar.gz" -C "$dir" packages
+            fi
+            rm -rf "$dir/packages"
+          done
+          # Prefix files whose base name appears in multiple targets
+          # (profiles.json, *.buildinfo, ...) to avoid duplicate asset names
+          while read -r name; do
+            for dir in ponwrt-*/; do
+              target="${dir#ponwrt-}"
+              target="${target%/}"
+              if [ -f "$dir$name" ]; then
+                mv "$dir$name" "$dir$target-$name"
+              fi
+            done
+          done < <(find ponwrt-* -type f -printf '%f\n' | sort | uniq -d)
+          for dir in ponwrt-*/; do
+            target="${dir#ponwrt-}"
+            target="${target%/}"
+            (cd "$dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum) \
+              > "sha256sums-$target"
+          done
 
       - name: Create GitHub release
         env:
@@ -133,10 +187,10 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          mapfile -d '' files < <(find release -type f -print0 | sort -z)
           args=(
             "$RELEASE_TAG"
-            release/*.tar.zst
-            release/sha256sums
+            "${files[@]}"
             --repo "$GITHUB_REPOSITORY"
             --target "$GITHUB_SHA"
             --title "PonWrt $RELEASE_TAG"
